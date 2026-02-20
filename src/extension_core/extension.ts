@@ -5,7 +5,7 @@ import { TimestampLinkProvider, NetlistLinkProvider } from './terminal_links';
 import { WaveformViewerProvider } from './viewer_provider';
 import { updateWCPServerFromConfiguration, WCPServer, wcpDefaultPort } from './wcp_server';
 import * as path from 'path';
-import { SignalGroupContextMenuEvent } from '../common/types';
+import { SignalGroupContextMenuEvent, NetlistFindStrategy } from '../common/types';
 
 // #region activate()
 export async function activate(context: vscode.ExtensionContext) {
@@ -196,6 +196,22 @@ export async function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(vscode.commands.registerCommand('vaporview.addAllInScopeRecursive', (e) => {
     viewerProvider.addAllInScopeToDocument(e, true, 128);
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand('vaporview.expandNodeRecursive', (e) => {
+    viewerProvider.expandNodeRecursive(e);
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand('vaporview.findNetlistNodeBFS', (e) => {
+    viewerProvider.findNetlistNode(e, NetlistFindStrategy.BFS);
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand('vaporview.findNetlistNodeDFS_Next', (e) => {
+    viewerProvider.findNetlistNode(e, NetlistFindStrategy.DFS_Next);
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand('vaporview.findNetlistNodeDFS_Prev', (e) => {
+    viewerProvider.findNetlistNode(e, NetlistFindStrategy.DFS_Prev);
   }));
 
   context.subscriptions.push(vscode.commands.registerCommand('vaporview.removeSelectedNetlist', (e) => {
@@ -526,17 +542,17 @@ export async function activate(context: vscode.ExtensionContext) {
       prompt: 'Enter the Surfer server URL',
       value: ''
     });
-    
+
     if (!serverUrl) {
       return;
     }
-    
+
     const bearerToken = await vscode.window.showInputBox({
       prompt: 'Enter bearer token (optional)',
       password: true,
       value: ''
     });
-    
+
     viewerProvider.openRemoteViewer(serverUrl, bearerToken);
   }));
 
@@ -546,7 +562,7 @@ export async function activate(context: vscode.ExtensionContext) {
       vscode.window.showInformationMessage(`WCP server is already running on port ${wcpServer.getPort()}`);
       return;
     }
-    
+
     const port = vscode.workspace.getConfiguration('vaporview').get<number>('wcp.port', wcpDefaultPort);
     wcpServer = new WCPServer(viewerProvider, context, port);
     try {
@@ -563,7 +579,7 @@ export async function activate(context: vscode.ExtensionContext) {
       vscode.window.showInformationMessage('WCP server is not running');
       return;
     }
-    
+
     wcpServer.stop();
     wcpServer = null;
     await vscode.workspace.getConfiguration('vaporview').update('wcp.enabled', false, vscode.ConfigurationTarget.Global);

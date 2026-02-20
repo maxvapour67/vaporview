@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { type DocumentId, type NetlistId, SignalGroupContextMenuEvent, SignalId, StateChangeType, WindowMessageType, type markerSetEvent, type signalEvent, type viewerDropEvent } from '../common/types';
+import { type DocumentId, type NetlistId, SignalGroupContextMenuEvent, SignalId, StateChangeType, WindowMessageType, NetlistFindStrategy, type markerSetEvent, type signalEvent, type viewerDropEvent } from '../common/types';
 import { scaleFromUnits, logScaleFromUnits } from '../common/functions';
 import { Worker } from 'worker_threads';
 import * as fs from 'fs';
@@ -9,6 +9,7 @@ import { WasmFormatHandler } from './wasm_handler';
 import { FsdbFormatHandler } from './fsdb_handler';
 import { SurferFormatHandler } from './surfer_handler';
 import { NetlistTreeDataProvider, type NetlistItem, netlistItemDragAndDropController, VaporviewStatusBar } from './tree_view';
+import { bool } from '@vscode/wasm-component-model';
 
 
 export interface VaporviewDocumentDelegate {
@@ -103,6 +104,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
   private activeDocument: VaporviewDocument | undefined;
   private lastActiveWebview: vscode.WebviewPanel | undefined;
   private lastActiveDocument: VaporviewDocument | undefined;
+  private netlistSearchLast: string | undefined;
   public get getActiveDocument(): VaporviewDocument | undefined {return this.activeDocument;}
   public get getLastActiveDocument(): VaporviewDocument | undefined {return this.lastActiveDocument;}
 
@@ -122,7 +124,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
   public readonly onDidChangeCustomDocument = this._onDidChangeCustomDocument.event;
 
   constructor(
-    private readonly _context: vscode.ExtensionContext, 
+    private readonly _context: vscode.ExtensionContext,
     private readonly wasmModule: WebAssembly.Module
   ) {
 
@@ -335,19 +337,19 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
       // This can be changed to the actual filename of the remote file
       // This is simpler so we avoid another http request
       const remoteUri = vscode.Uri.parse(`vaporview-remote://${sanitizedUrl}/remote-waveforms.vcd`).with({scheme: 'vaporview-remote'});
-      
+
       // Store connection info for use in openCustomDocument
       const connectionInfo = { serverUrl, bearerToken };
       this.remoteConnections.set(remoteUri.toString(), connectionInfo);
-      
+
       // Persist connection info to extension state for reload recovery
       await this._context.globalState.update(`remote-connection-${remoteUri.toString()}`, connectionInfo);
-      
+
       // Use VS Code's standard document opening mechanism
       await vscode.commands.executeCommand('vscode.openWith', remoteUri, WaveformViewerProvider.viewType);
-      
+
       this.log.appendLine(`Opened remote viewer for ${serverUrl}`);
-      
+
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to open remote viewer: ${error}`);
       this.log.appendLine(`Failed to open remote viewer: ${error}`);
@@ -527,7 +529,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
   setMarkerAtTimeWithUnits(time: number, unit: string, altMarker: number) {
 
     if (!this.lastActiveDocument) {return;}
-  
+
     const metadata  = this.lastActiveDocument.metadata;
     const timeScale = metadata.timeScale;
     const timeUnit  = scaleFromUnits(metadata.timeUnit);
@@ -713,7 +715,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
         vscode.window.showWarningMessage('Signal not found: ' + e.netlistId);
         return null;
       }
-    
+
     } else {
       // Check for instance path
       if (e.instancePath !== undefined) {
@@ -770,14 +772,14 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
           }
         }
         break;
-      } 
+      }
       case 'remove': {
         if (metadata.contextValue !== 'netlistScope') {
           const netlistId = metadata.netlistId;
           document.removeSignalFromWebview(netlistId, undefined, false);
         }
         break;
-      } 
+      }
       case 'reveal': {
         this.netlistView.reveal(metadata, {select: true, focus: false, expand: 0});
         break;
@@ -952,7 +954,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
   public async addAllInScopeToDocument(e: NetlistItem, recursive: boolean, maxChildren: number) {
     if (!this.activeDocument) {return;}
     const document = this.activeDocument;
-    
+
     if (e === undefined) { // Executed from the command palette
       vscode.window.showInputBox({
         prompt: 'Enter scope name',
@@ -1003,6 +1005,242 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
     this.filterAddSignalsInNetlist(netlistVariables, noWarning);
   }
 
+    public async expandNodeRecursive(e: NetlistItem) {
+    if (!this.activeDocument) {return;}
+    const document = this.activeDocument;
+
+    if (e === undefined) { // Executed from the command palette
+      vscode.window.showInputBox({
+        prompt: 'Enter scope name',
+        placeHolder: 'top.mid.scope'
+      }).then(userInput => {
+        if (userInput !== undefined && userInput !== '') {
+          this.expandNetlistItemRecursiveByName(`${userInput}`);
+        }
+      });
+      return;
+    }
+    if (e.collapsibleState === vscode.TreeItemCollapsibleState.None) {return;}
+    this.expandNetlistItemRecursive(document, e);
+  }
+
+  public async expandNetlistItemRecursiveByName(name: string) {
+    if (!this.activeDocument) {return;}
+    const document = this.activeDocument;
+    const netlistItem = await document.findTreeItem(name, undefined, undefined);
+    if (netlistItem === null || netlistItem.contextValue !== 'netlistScope') {
+      vscode.window.showWarningMessage('Scope not found: ' + name);
+      return;
+    }
+    this.expandNetlistItemRecursive(document, netlistItem);
+  }
+
+  public async expandNetlistItemRecursive(document: VaporviewDocument, netlistItem: NetlistItem, noWarning: boolean = false) {
+
+    if (netlistItem.contextValue !== 'netlistScope') {return;}
+
+    const netlistScopes: NetlistItem[] = [netlistItem];
+
+    while (netlistScopes.length > 0) {
+
+      const parentScope = netlistScopes.shift();
+      const children = await document.getScopeChildren(parentScope);
+      children.forEach((element) => {
+
+        this.netlistView.reveal(element, {select: false, focus: false, expand: true});
+
+        if (element.contextValue === 'netlistVar') {
+        }
+        else if (element.contextValue === 'netlistScope') {
+          netlistScopes.push(element);
+        }
+      });
+    }
+  }
+
+  public async findNetlistNode(e: NetlistItem, strategy: NetlistFindStrategy) {
+    if (!this.activeDocument) {return;}
+    const document = this.activeDocument;
+
+    let prompt: string;
+    switch (strategy) {
+      case NetlistFindStrategy.BFS:      {prompt = "Find Child"; break;}
+      case NetlistFindStrategy.DFS_Next: {prompt = "Find Next"; break;}
+      case NetlistFindStrategy.DFS_Prev: {prompt = "Find Prev"; break;}
+      default: { vscode.window.showWarningMessage('Unsupported search strategy: ' + strategy); return; break;}
+    }
+
+    const search_str = await vscode.window.showInputBox({
+        prompt: prompt + " >",
+        value: this.netlistSearchLast,
+    });
+    if (search_str !== undefined && search_str !== '') {
+      this.netlistSearchLast = search_str;
+      if (e === undefined) { // Executed from the command palette
+        vscode.window.showInputBox({
+          prompt: 'Enter scope name',
+          placeHolder: 'top.mid.scope'
+        }).then(userInput => {
+          if (userInput !== undefined && userInput !== '') {
+            this.findNetlistItemByName(`${userInput}`, search_str, strategy);
+          }
+        });
+        return;
+      }
+      this.findNetlistItem(document, e, search_str, strategy);
+    }
+  }
+
+  public async findNetlistItemByName(name: string, search_str: string, strategy: NetlistFindStrategy) {
+    if (!this.activeDocument) {return;}
+    const document = this.activeDocument;
+    const netlistItem = await document.findTreeItem(name, undefined, undefined);
+    if (netlistItem === null || netlistItem.contextValue !== 'netlistScope') {
+      vscode.window.showWarningMessage('Scope not found: ' + name);
+      return;
+    }
+    this.findNetlistItem(document, netlistItem, search_str, strategy);
+  }
+
+  public async findNetlistItem(document: VaporviewDocument, netlistItem: NetlistItem, search_str: string, strategy: NetlistFindStrategy, noWarning: boolean = false) {
+    switch (strategy) {
+      case NetlistFindStrategy.BFS:      {return this.findNetlistItemBFS(document, netlistItem, search_str);}
+      case NetlistFindStrategy.DFS_Next: {return this.findNextNetlistItemDFS(document, netlistItem, search_str, false);}
+      case NetlistFindStrategy.DFS_Prev: {return this.findNextNetlistItemDFS(document, netlistItem, search_str, true);}
+      default: { vscode.window.showWarningMessage('Unsupported search strategy: ' + strategy); return; break;}
+    }
+  }
+
+  public async findNetlistItemBFS(document: VaporviewDocument, netlistItem: NetlistItem, search_str: string) {
+    if (netlistItem.contextValue !== 'netlistScope' || netlistItem.collapsibleState === vscode.TreeItemCollapsibleState.None) {
+      return;
+    }
+
+    const netlistScopes: NetlistItem[] = [netlistItem];
+
+    const checkNodeFound = (node: NetlistItem | undefined): boolean => {
+      if (node !== undefined && node.label.includes(search_str)) {
+        this.netlistView.reveal(node, {select: true, focus: true, expand: true});
+        return true
+      }
+      return false;
+    }
+
+    while (netlistScopes.length > 0) {
+      const currentNode = netlistScopes.shift();
+      if (checkNodeFound(currentNode)) {
+        return;
+      }
+      const children = await document.getScopeChildren(currentNode);
+      children.forEach((element) => {
+        if (element.contextValue === 'netlistVar') {
+          if (checkNodeFound(element)) {
+            return;
+          }
+        }
+        else if (element.contextValue === 'netlistScope') {
+          netlistScopes.push(element);
+        }
+      });
+    }
+    vscode.window.showInformationMessage('No nodes matching search string ' + search_str + '" exist under node "' + netlistItem.label + '"')
+  }
+
+  public async findNextNetlistItemDFS(document: VaporviewDocument, netlistItem: NetlistItem, search_str: string, reverse: boolean) {
+    const checkNodeFound = (node: NetlistItem | undefined): boolean => {
+      if (node !== undefined && node.label.includes(search_str)) {
+        this.netlistView.reveal(node, {select: true, focus: true, expand: true});
+        return true
+      }
+      return false;
+    }
+
+    const getNextSiblings = async (node: NetlistItem, reverse: boolean): Promise<NetlistItem[]> => {
+      let found_items: NetlistItem[] = [];
+      const nodeParent = await document.findTreeItem(node.scopePath.join('.'), undefined, undefined);
+      if (nodeParent !== undefined && nodeParent !== null) {
+        const siblings = await document.getScopeChildren(nodeParent);
+        if (reverse) {
+          siblings.reverse();
+        }
+        let nodeFound: boolean = false;
+        siblings.forEach((element) => {
+          if (nodeFound) {
+            found_items.push(element);
+          } else {
+            nodeFound = element == node;
+          }
+        });
+      }
+      return found_items;
+    }
+
+    const recurse = async (node: NetlistItem | undefined, reverse: boolean, skipSelf: boolean = false): Promise<boolean> => {
+      if (node === undefined) {
+        return false;
+      }
+
+      if (!skipSelf) {
+        if (checkNodeFound(node)) {
+          return true;
+        }
+      }
+
+      if (node.contextValue === 'netlistScope') {
+        const children = await document.getScopeChildren(node);
+        if (reverse) {
+          children.reverse();
+        }
+
+        for (const child of children) {
+          if (child.contextValue === 'netlistVar') {
+            if (checkNodeFound(child)) {
+              return true;
+            }
+          } else if (child.contextValue === 'netlistScope') {
+              if (await recurse(child, reverse))
+                return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    let currentRoot: NetlistItem = netlistItem;
+
+    var recurseSelf: boolean = true;
+    var found: boolean = false;
+    while (currentRoot !== null && currentRoot !== undefined) {
+      // recurse self first with skipSelf=true
+      if (currentRoot.contextValue === 'netlistScope' && recurseSelf) {
+        if (await(recurse(currentRoot, reverse, true))) {
+          found = true;
+          break;
+        }
+      }
+      // recursively search all next siblings
+      const siblings = await getNextSiblings(currentRoot, reverse);
+      for (const sibling of siblings) {
+        if (await(recurse(sibling, reverse, false))) {
+          found = true;
+          break;
+        }
+      }
+
+      // move up and to the next parent's sibling
+      const currentRootParent = await document.findTreeItem(currentRoot.scopePath.join('.'), undefined, undefined);
+      if (currentRootParent === null || currentRootParent === undefined) {
+        break;
+      }
+
+      currentRoot = currentRootParent;
+      recurseSelf = false; // don't recurse the 'current' node anymore as it was already searched, we just need to search next siblings at this stage
+    }
+    if (!found) {
+      vscode.window.showInformationMessage('No nodes more matching search string ' + search_str + '" exist ' + (reverse ? 'before' : 'after') + ' node "' + netlistItem.label + '"')
+    }
+  }
+
   public filterAddSignalsInNetlist(netlistElements: NetlistItem[], noWarning: boolean = false) {
 
     const document = this.activeDocument;
@@ -1017,7 +1255,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
       vscode.window.showWarningMessage('You are about to add a large number of signals to the waveform viewer. This may cause performance issues. Do you want to continue?', 'Yes', 'No').then((response) => {
         if (response === 'Yes') {
           document.renderSignals(elementList, [], undefined);
-        } 
+        }
       });
     } else {
       document.renderSignals(elementList, [], undefined);

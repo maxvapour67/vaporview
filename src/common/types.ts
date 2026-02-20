@@ -62,6 +62,13 @@ export enum WindowMessageType {
   Info    = 'info',
 }
 
+export enum NetlistFindStrategy {
+    BFS = "BFS",
+    DFS_Next = "DFS_Next",
+    DFS_Prev = "DFS_Prev",
+    none = "none"
+}
+
 export enum StateChangeType {
   None    = 0,
   Restore = 1,
